@@ -110,6 +110,57 @@ mod tests {
         Ok(())
     }
 
+    // ADD-PATH churn: a prefix's only path is withdrawn and reclaimed, then a
+    // new path id (a fresh mui) announces it again, many times over. A stored
+    // prefix keeps its CHT slot after its last record goes, so the in-memory
+    // prefix count must follow the record map's empty <-> non-empty
+    // transitions: before this it was decremented on every emptying but
+    // incremented only when the slot was first created, and wrapped below
+    // zero (netom's rib_unit_num_unique_prefixes read 2^64 - n). A removal
+    // that finds nothing must not decrement either.
+    #[test]
+    fn prefix_count_follows_remove_and_readd_cycles(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let store = StarCastRib::<PrefixAs, MemoryOnlyConfig>::try_default()?;
+        let p = Prefix::from_str("10.9.0.0/16")?;
+        let other = Prefix::from_str("10.10.0.0/16")?;
+        store.insert(&other, active(1), None)?;
+
+        for cycle in 0..200u32 {
+            let mui = 1000 + cycle;
+            store.insert(&p, active(mui), None)?;
+            assert_eq!(store.prefixes_count().in_memory(), 2, "cycle {cycle}");
+            assert_eq!(store.prefixes_count().total(), 2, "cycle {cycle}");
+            // Overwriting the same record is not a new prefix.
+            store.insert(&p, active(mui), None)?;
+            assert_eq!(store.prefixes_count().in_memory(), 2, "cycle {cycle}");
+
+            assert!(store.remove_record(&p, mui)?);
+            assert_eq!(store.prefixes_count().in_memory(), 1, "cycle {cycle}");
+            assert_eq!(store.prefixes_count().total(), 1, "cycle {cycle}");
+            // A second removal of the same, already empty, prefix is a no-op.
+            assert!(!store.remove_record(&p, mui)?);
+            assert_eq!(store.prefixes_count().in_memory(), 1, "cycle {cycle}");
+            assert_eq!(store.prefixes_count().total(), 1, "cycle {cycle}");
+        }
+
+        // The batched path (remove_muis) as well, with two paths per cycle.
+        for cycle in 0..50u32 {
+            let (a, b) = (5000 + 2 * cycle, 5001 + 2 * cycle);
+            store.insert(&p, active(a), None)?;
+            store.insert(&p, active(b), None)?;
+            assert_eq!(store.prefixes_count().in_memory(), 2, "batch {cycle}");
+            store.remove_mui(a)?;
+            assert_eq!(store.prefixes_count().in_memory(), 2, "batch {cycle}");
+            store.remove_mui(b)?;
+            assert_eq!(store.prefixes_count().in_memory(), 1, "batch {cycle}");
+            assert_eq!(store.prefixes_count().total(), 1, "batch {cycle}");
+        }
+        assert_eq!(store.routes_count().in_memory(), 1);
+        assert_eq!(store.routes_count().total(), 1);
+        Ok(())
+    }
+
     // Removing a mui that the store never saw must be a harmless no-op.
     #[test]
     fn remove_unknown_mui_is_noop(

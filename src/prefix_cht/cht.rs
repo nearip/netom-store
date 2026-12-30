@@ -297,25 +297,30 @@ impl<M: Send + Sync + Debug + Display + Meta> MultiMap<M> {
     // after updating it, if it's more than 1. Returns None if this is the
     // first entry.
     #[allow(clippy::type_complexity)]
+    // Insert or overwrite the record for the record's mui. Also returns
+    // whether the map held no record before this call, decided under the same
+    // lock as the insert: the prefix count follows the map's empty <-> non-empty
+    // transitions, and only the caller that made one may count it.
     pub(crate) fn upsert_record(
         &self,
         new_rec: Record<M>,
-    ) -> FatalResult<(Option<(MultiMapValue<M>, usize)>, usize)> {
+    ) -> FatalResult<(Option<(MultiMapValue<M>, usize)>, usize, bool)> {
         let (mut record_map, retry_count) = self.acquire_write_lock()?;
         let key = new_rec.multi_uniq_id;
+        let was_empty = record_map.is_empty();
 
         match record_map.contains_key(&key) {
             true => {
                 let old_rec = record_map
                     .insert(key, MultiMapValue::from(new_rec))
                     .map(|r| (r, record_map.len()));
-                Ok((old_rec, retry_count))
+                Ok((old_rec, retry_count, was_empty))
             }
             false => {
                 let new_rec = MultiMapValue::from(new_rec);
                 let old_rec = record_map.insert(key, new_rec);
                 assert!(old_rec.is_none());
-                Ok((None, retry_count))
+                Ok((None, retry_count, was_empty))
             }
         }
     }
@@ -323,11 +328,14 @@ impl<M: Send + Sync + Debug + Display + Meta> MultiMap<M> {
     // Physically drop the record for `mui` from this prefix's record map,
     // releasing the MultiMapValue (and thereby its reference to the interned
     // attribute blob). Unlike marking a mui as withdrawn (a status flip), this
-    // reclaims the HashMap slot. Returns `(removed, map_now_empty)`.
+    // reclaims the HashMap slot. Returns `(removed, emptied)`: `emptied` is
+    // true only when this call removed the map's last record. A removal from a
+    // map that was already empty empties nothing, so the prefix count is
+    // decremented once per non-empty -> empty transition, never twice.
     pub(crate) fn remove_mui(&self, mui: u32) -> FatalResult<(bool, bool)> {
         let (mut record_map, _retry_count) = self.acquire_write_lock()?;
         let removed = record_map.remove(&mui).is_some();
-        let now_empty = record_map.is_empty();
+        let now_empty = removed && record_map.is_empty();
         // HashMap::remove never shrinks capacity; reclaim it once the map has
         // emptied out well below its allocation.
         if removed && record_map.capacity() > 4 * record_map.len().max(1) {
@@ -681,7 +689,7 @@ impl<AF: AddressFamily, M: Meta, const ROOT_SIZE: usize>
         guard: &Guard,
     ) -> Result<(UpsertReport, Option<MultiMapValue<M>>), PrefixStoreError>
     {
-        let mut prefix_is_new = true;
+        let prefix_is_new: bool;
         let mut mui_is_new = true;
 
         let (mui_count, cas_count) =
@@ -698,7 +706,7 @@ impl<AF: AddressFamily, M: Meta, const ROOT_SIZE: usize>
                         );
                     }
 
-                    let (mui_count, retry_count) = stored_prefix
+                    let (mui_count, retry_count, was_empty) = stored_prefix
                         .record_map
                         .upsert_record(record)
                         .map_err(|_| PrefixStoreError::FatalError)?;
@@ -706,11 +714,14 @@ impl<AF: AddressFamily, M: Meta, const ROOT_SIZE: usize>
                     // See if someone beat us to creating the record.
                     if mui_count.is_some() {
                         mui_is_new = false;
-                        prefix_is_new = false;
                     } else {
                         self.counters.inc_routes_count();
                     }
 
+                    // Count the prefix only if this insert filled an empty
+                    // record map: another caller may have stored a record
+                    // for a different mui in the new slot first.
+                    prefix_is_new = was_empty;
                     if prefix_is_new {
                         self.counters
                             .inc_prefixes_count(stored_prefix.prefix.len());
@@ -730,16 +741,26 @@ impl<AF: AddressFamily, M: Meta, const ROOT_SIZE: usize>
                         prefix.len()
                     );
                     }
-                    prefix_is_new = false;
-
                     // Update the already existing record_map with our
                     // caller's record.
                     stored_prefix.set_ps_outdated(guard)?;
 
-                    let (mui_count, retry_count) = stored_prefix
+                    let (mui_count, retry_count, was_empty) = stored_prefix
                         .record_map
                         .upsert_record(record)
                         .map_err(|_| PrefixStoreError::FatalError)?;
+
+                    // A stored prefix outlives the removal of its last
+                    // record (the slot stays in the CHT), and that removal
+                    // decremented the prefix count. Refilling the empty map
+                    // makes the prefix live again, so it counts again;
+                    // without this every remove/re-add cycle took one more
+                    // off the count until it wrapped below zero.
+                    prefix_is_new = was_empty;
+                    if prefix_is_new {
+                        self.counters
+                            .inc_prefixes_count(stored_prefix.prefix.len());
+                    }
 
                     // The mui is new only if it held no record here: an
                     // overwrite of an existing record is not a new route.
